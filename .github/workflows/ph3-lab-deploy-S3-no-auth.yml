@@ -1,4 +1,4 @@
-name: ph3-lab-deploy-S3
+name: ph3-lab-deploy-S3-no-auth
 
 on:
   workflow_call:
