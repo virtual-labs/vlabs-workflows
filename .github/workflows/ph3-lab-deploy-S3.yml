@@ -2,6 +2,18 @@ name: ph3-lab-deploy-S3
 
 on:
   workflow_call:
+    inputs:
+      tool_repo:
+        description: Repository of the build tool
+        type: string
+        default: virtual-labs/ph4-lab-mgmt
+      tool_ref:
+        description: Branch or tag of the build tool; its default branch if empty
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   workflow_authorization:
@@ -12,102 +24,105 @@ jobs:
          uses: 74th/workflow-permission-action@1.0.0
          with:
            users: priya100raman,ravikiran2020,shraddha
-           
+
   build:
     name: Ph3 lab build
     runs-on: ubuntu-latest
     needs: workflow_authorization
     outputs:
-      baseurl: ${{ steps.get_baseurl.outputs.baseurl }}
-      phase: ${{ steps.get_phase_code.outputs.phase }}
-      code: ${{ steps.get_phase_code.outputs.code }}
+      folder: ${{ steps.target.outputs.folder }}
+      bucket: ${{ steps.target.outputs.bucket }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
 
-      - name: Install Node  
-        uses: actions/setup-node@v3
+      - name: Install Node
+        uses: actions/setup-node@v7
         with:
           node-version: 24
-        
-      - name: Build ph3 lab
+
+      # Decided first, so that a bad descriptor stops the run early.
+      - name: Choose the S3 folder and bucket
+        id: target
         run: |
-          git clone --depth=1 https://github.com/virtual-labs/ph4-lab-mgmt
-          cd ph4-lab-mgmt
-          npm install
+          folder=$(jq -er '.baseUrl | split(".")[0]' lab-descriptor.json)
+          phase=$(jq -r '.phase' lab-descriptor.json)
+          code=$(jq -r '.broadArea.code' lab-descriptor.json)
+
+          # The deploy deletes whatever else is in this folder, so it must
+          # never be empty: that would be the whole bucket.
+          if ! [[ $folder =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
+            echo "::error::baseUrl in lab-descriptor.json gives an invalid folder: '$folder'"
+            exit 1
+          fi
+
+          bucket=default.ph3.vlabs.ac.in
+          if [[ $phase == 3-ext && $code =~ ^(CSE|ECE|MECH)$ ]]; then
+            bucket=cse-ece-mech.ph3-ext.vlabs.ac.in
+          elif [[ $phase == 2 ]]; then
+            bucket=default.ph2.vlabs.ac.in
+          fi
+
+          echo "folder=$folder" >> "$GITHUB_OUTPUT"
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
+          echo "Deploying to s3://$bucket/$folder"
+
+      # Exits with an error if a page or an experiment fails to build, or if the
+      # shared assets are not published yet.
+      - name: Build ph3 lab
+        env:
+          TOOL_REPO: ${{ inputs.tool_repo }}
+          TOOL_REF: ${{ inputs.tool_ref }}
+        run: |
+          # Some labs have an old build in their repository
+          rm -rf build
+          git clone --depth=1 ${TOOL_REF:+--branch "$TOOL_REF"} "https://github.com/$TOOL_REPO" lab-build-tool
+          cd lab-build-tool
+          npm ci
           node main.js buildLab --debug --env=production --src=../
-          cd ../
-          
+
       - name: Display ph3 lab build files
         run: ls -R build
 
-      - name: Get base url from lab descriptor
-        id: get_baseurl
-        run: |
-          baseurl=$( jq '.baseUrl' lab-descriptor.json )
-          
-          echo "baseurl=$baseurl" >> $GITHUB_OUTPUT
-          echo "baseurl=$baseurl"
-          
-      - name: Get code and phase from lab descriptor
-        id: get_phase_code
-        run: |
-          phase=$( jq '.phase' lab-descriptor.json )
-          code=$( jq '.broadArea.code' lab-descriptor.json )
-          echo "phase=$phase" >> $GITHUB_OUTPUT
-          echo "code=$code" >> $GITHUB_OUTPUT
-          echo "phase=$phase"
-          echo "code=$code"
-          
       - name: Upload ph3 lab artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ph3-lab
-          path: './build'
+          path: ./build
+          if-no-files-found: error
 
   deploy:
     name: Deploy to S3
     runs-on: ubuntu-latest
     needs: build
-    
     steps:
-    - name: Download ph3 lab artifact
-      uses: actions/download-artifact@v4
-      with:
-        name: ph3-lab
-        path: ./ph3-lab
+      - name: Download ph3 lab artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ph3-lab
+          path: ./ph3-lab
 
-    - name: Display downloaded ph3 lab files
-      run: ls -R ph3-lab
-
-    - name: Display S3 folder name
-      run: |
-        echo ${{ needs.build.outputs.baseurl }}
-        s3folder=$( echo ${{ needs.build.outputs.baseurl }} | cut -d "." -f 1 )
-        echo $s3folder
-      
-    - name: Set AWS credentials
-      uses: aws-actions/configure-aws-credentials@v1
-      with:
+      - name: Set AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
           aws-access-key-id: ${{ secrets.AWS_PROD_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_PROD_SECRET_ACCESS_KEY }}
           aws-region: ap-south-1
-          
-    - name: Sync files to S3 bucket
-      run: |
-        s3folder=$( echo ${{ needs.build.outputs.baseurl }} | cut -d "." -f 1 )
-        echo $s3folder
-        phase=$( echo ${{ needs.build.outputs.phase }} )
-        code=$( echo ${{ needs.build.outputs.code }} )
-        echo $phase
-        echo $code
-        s3Bucket="default.ph3.vlabs.ac.in"
-        if [ $phase == "3-ext" ] && [[ $code == "CSE" || $code == "ECE" || $code == "MECH" ]]; then
-          s3Bucket="cse-ece-mech.ph3-ext.vlabs.ac.in"
-        fi  
-        if [ $phase == "2" ]; then
-          s3Bucket="default.ph2.vlabs.ac.in"
-        fi  
-        echo $s3Bucket
-        aws s3 sync ph3-lab s3://$s3Bucket/$s3folder --delete
- 
+
+      # A lab's files keep their names when they change, so browsers and the CDN
+      # keep them for a limited time only. Pages go last: they must not appear
+      # before the files they need. The final sync only deletes.
+      - name: Sync files to S3 bucket
+        env:
+          TARGET: s3://${{ needs.build.outputs.bucket }}/${{ needs.build.outputs.folder }}
+        run: |
+          media=(--exclude "*.html" --exclude "*.json" --exclude "*.js" --exclude "*.css")
+          code=(--exclude "*" --include "*.js" --include "*.css" --exclude "*/sw.js")
+          pages=(--exclude "*" --include "*.html" --include "*.json")
+          workers=(--exclude "*" --include "*/sw.js")
+
+          aws s3 sync ph3-lab "$TARGET" "${media[@]}" --cache-control "public, max-age=86400"
+          aws s3 sync ph3-lab "$TARGET" "${code[@]}" --cache-control "public, max-age=3600"
+          aws s3 sync ph3-lab "$TARGET" "${pages[@]}" --cache-control "public, max-age=300"
+          aws s3 sync ph3-lab "$TARGET" "${workers[@]}" --cache-control "no-cache"
+          aws s3 sync ph3-lab "$TARGET" --delete --size-only
